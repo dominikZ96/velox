@@ -1614,6 +1614,83 @@ TEST_F(ParquetReaderTest, varcharFilters) {
   filters.clear();
 }
 
+TEST_F(ParquetReaderTest, varcharInSortedRange) {
+  const auto rowType = ROW({"name"}, {VARCHAR()});
+  const auto input =
+      makeRowVector({"name"}, {makeFlatVector<std::string>({"m", "mm", "n"})});
+
+  struct FilterCase {
+    std::vector<std::string> values;
+    std::vector<std::string> expected;
+  };
+  const std::vector<FilterCase> cases = {
+      // The row group's [m, n] lies in a gap of the IN set's [a, z].
+      {{"a", "z"}, {}},
+      // Preserve matches at both inclusive boundaries and in the interior.
+      {{"a", "m"}, {"m"}},
+      {{"n", "z"}, {"n"}},
+      {{"a", "mm"}, {"mm"}},
+  };
+
+  for (const bool dictionary : {false, true}) {
+    SCOPED_TRACE(fmt::format("dictionary={}", dictionary));
+    ParquetWriterOptions writerOptions;
+    writerOptions.enableDictionary = dictionary;
+    const auto* sink = write(input, writerOptions);
+
+    for (const bool largeList : {false, true}) {
+      SCOPED_TRACE(fmt::format("largeList={}", largeList));
+      for (const auto& testCase : cases) {
+        SCOPED_TRACE(
+            fmt::format("IN ({}, {})", testCase.values[0], testCase.values[1]));
+        auto reader = createReaderInMemory(*sink);
+        const auto metadata = reader->fileMetaData();
+        ASSERT_EQ(metadata.numRowGroups(), 1);
+        ASSERT_EQ(metadata.numRows(), 3);
+        auto column = metadata.rowGroup(0).columnChunk(0);
+        ASSERT_TRUE(column.hasStatistics());
+        ASSERT_EQ(column.getColumnMetadataStatsMinValue(), "m");
+        ASSERT_EQ(column.getColumnMetadataStatsMaxValue(), "n");
+        EXPECT_EQ(column.hasDictionaryPageOffset(), dictionary);
+
+        auto values = testCase.values;
+        if (largeList) {
+          for (int i = 0; i < 1000; ++i) {
+            values.push_back(fmt::format("a{:04}", i));
+            values.push_back(fmt::format("z{:04}", i));
+          }
+        }
+        auto scanSpec = makeScanSpec(rowType);
+        scanSpec->getOrCreateChild(Subfield("name"))
+            ->setFilter(std::make_unique<BytesValues>(values, false));
+        auto rowOptions = makeRowReaderOpts(rowType);
+        rowOptions.setScanSpec(scanSpec);
+        auto rowReader = reader->createRowReader(rowOptions);
+        const auto expected = makeRowVector(
+            {"name"}, {makeFlatVector<std::string>(testCase.expected)});
+
+        VectorPtr result = BaseVector::create(rowType, 0, leafPool_.get());
+        uint64_t scannedRows = 0;
+        vector_size_t outputRows = 0;
+        while (const auto rows = rowReader->next(100, result)) {
+          scannedRows += rows;
+          assertEqualVectorPart(expected, result, outputRows);
+          outputRows += result->size();
+        }
+        EXPECT_EQ(outputRows, expected->size());
+
+        // Verify metadata pruning using both statistics and scanned rows.
+        const bool skip = testCase.expected.empty();
+        dwio::common::RuntimeStats stats;
+        rowReader->updateRuntimeStats(stats);
+        EXPECT_EQ(stats.skippedStrides, skip ? 1 : 0);
+        EXPECT_EQ(stats.processedStrides, skip ? 0 : 1);
+        EXPECT_EQ(scannedRows, skip ? 0 : 3);
+      }
+    }
+  }
+}
+
 TEST_F(ParquetReaderTest, readDifferentEncodingsWithFilter) {
   FilterMap filters;
   filters.insert({"n_1", exec::equal(1)});
