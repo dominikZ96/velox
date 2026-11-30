@@ -50,12 +50,14 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           df -h .
 
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: cache
         with:
           path: ${{ runner.temp }}/velox-ccache
           key: fork-in-range-${{ runner.os }}-${{ hashFiles('.github/workflows/fork-in-range.yml', '.github/scripts/fork-in-range-ci.sh', 'scripts/setup-versions.sh') }}-${{ github.sha }}
           restore-keys: |
             fork-in-range-${{ runner.os }}-${{ hashFiles('.github/workflows/fork-in-range.yml', '.github/scripts/fork-in-range-ci.sh', 'scripts/setup-versions.sh') }}-
+            fork-in-range-${{ runner.os }}-
 
       - name: Build and validate in the official dependency image
         run: |
@@ -75,3 +77,10 @@ jobs:
           path: _build/fork-in-range-reports/
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Save compilation cache even when validation fails
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/velox-ccache
+          key: ${{ steps.cache.outputs.cache-primary-key }}

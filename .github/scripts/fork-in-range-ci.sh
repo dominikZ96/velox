@@ -33,6 +33,11 @@ trap 'ccache --show-stats > "$reports/ccache.txt"' EXIT
   uname -a
 } >"$reports/environment.txt"
 
+# Spark XML functions were added after the pinned dependency image was built.
+apt-get update 2>&1 | tee "$reports/dependencies.log"
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libxml2-dev \
+  2>&1 | tee -a "$reports/dependencies.log"
+
 cmake -S . -B "$build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
