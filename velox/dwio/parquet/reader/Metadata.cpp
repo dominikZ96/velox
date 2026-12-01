@@ -217,22 +217,6 @@ inline std::optional<int64_t> getMax(
                                 : std::nullopt);
 }
 
-template <>
-inline std::optional<std::string> getMin(
-    const thrift::Statistics& columnChunkStats) {
-  return columnChunkStats.min_value()
-      ? columnChunkStats.min_value().to_optional()
-      : columnChunkStats.min().to_optional();
-}
-
-template <>
-inline std::optional<std::string> getMax(
-    const thrift::Statistics& columnChunkStats) {
-  return columnChunkStats.max_value()
-      ? columnChunkStats.max_value().to_optional()
-      : columnChunkStats.max().to_optional();
-}
-
 std::optional<Timestamp> integerToTimestamp(
     std::optional<int64_t> value,
     std::optional<thrift::ConvertedType> convertedType,
@@ -271,6 +255,7 @@ std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromThrift(
     const velox::Type& type,
     uint64_t numRowsInRowGroup,
     thrift::Type physicalType,
+    bool hasTypeDefinedColumnOrder,
     std::optional<thrift::ConvertedType> convertedType,
     const std::optional<thrift::LogicalType>& logicalType) {
   std::optional<uint64_t> nullCount =
@@ -341,15 +326,30 @@ std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromThrift(
           getMax<double>(columnChunkStats),
           std::nullopt);
     case TypeKind::VARCHAR:
-    case TypeKind::VARBINARY:
+    case TypeKind::VARBINARY: {
+      std::optional<std::string> minimum;
+      std::optional<std::string> maximum;
+      // Deprecated min/max may use signed byte ordering. Only modern bounds
+      // with type-defined byte ordering are safe for string range comparisons.
+      if (hasTypeDefinedColumnOrder &&
+          (physicalType == thrift::Type::BYTE_ARRAY ||
+           physicalType == thrift::Type::FIXED_LEN_BYTE_ARRAY)) {
+        minimum = columnChunkStats.min_value().to_optional();
+        maximum = columnChunkStats.max_value().to_optional();
+        if (minimum && maximum && *minimum > *maximum) {
+          minimum.reset();
+          maximum.reset();
+        }
+      }
       return std::make_unique<dwio::common::StringColumnStatistics>(
           valueCount,
           hasNull,
           std::nullopt,
           std::nullopt,
-          getMin<std::string>(columnChunkStats),
-          getMax<std::string>(columnChunkStats),
+          minimum,
+          maximum,
           std::nullopt);
+    }
     case TypeKind::TIMESTAMP:
       if ((physicalType == thrift::Type::INT32 &&
            convertedType == thrift::ConvertedType::DATE) ||
@@ -448,6 +448,7 @@ std::unique_ptr<dwio::common::ColumnStatistics>
 ColumnChunkMetaDataPtr::getColumnStatistics(
     const TypePtr type,
     int64_t numRows,
+    bool hasTypeDefinedColumnOrder,
     std::optional<thrift::ConvertedType> convertedType,
     const std::optional<thrift::LogicalType>& logicalType) {
   VELOX_CHECK(hasStatistics());
@@ -458,6 +459,7 @@ ColumnChunkMetaDataPtr::getColumnStatistics(
       *type,
       numRows,
       apache::thrift::can_throw(*metaData.type()),
+      hasTypeDefinedColumnOrder,
       convertedType,
       logicalType);
 }
@@ -629,6 +631,12 @@ int64_t FileMetaDataPtr::numRows() const {
 
 int FileMetaDataPtr::numRowGroups() const {
   return thriftFileMetaDataPtr(ptr_)->row_groups()->size();
+}
+
+bool FileMetaDataPtr::hasTypeDefinedColumnOrder(uint32_t column) const {
+  auto orders = thriftFileMetaDataPtr(ptr_)->column_orders();
+  return orders.has_value() && column < orders->size() &&
+      orders->at(column).getType() == thrift::ColumnOrder::Type::TYPE_ORDER;
 }
 
 int64_t FileMetaDataPtr::keyValueMetadataSize() const {
