@@ -607,6 +607,31 @@ bool NegatedBytesRange::testingEquals(const Filter& other) const {
   return false;
 }
 
+BytesValues::BytesValues(
+    const std::vector<std::string>& values,
+    bool nullAllowed)
+    : Filter(true, nullAllowed, FilterKind::kBytesValues) {
+  VELOX_CHECK(!values.empty(), "values must not be empty");
+
+  for (const auto& value : values) {
+    lengths_.insert(value.size());
+    values_.insert(value);
+  }
+
+  sortedValues_.assign(values_.begin(), values_.end());
+  std::sort(sortedValues_.begin(), sortedValues_.end());
+  lower_ = sortedValues_.front();
+  upper_ = sortedValues_.back();
+}
+
+BytesValues::BytesValues(const BytesValues& other, bool nullAllowed)
+    : Filter(true, nullAllowed, FilterKind::kBytesValues),
+      lower_(other.lower_),
+      upper_(other.upper_),
+      values_(other.values_),
+      lengths_(other.lengths_),
+      sortedValues_(other.sortedValues_) {}
+
 folly::dynamic BytesValues::serialize() const {
   auto obj = Filter::serializeBase();
   folly::dynamic values = folly::dynamic::array;
@@ -1270,6 +1295,18 @@ bool BytesValues::testBytesRange(
     return false;
   }
 
+  if (min.has_value() && max.has_value()) {
+    // Find the first IN value at or above the statistics minimum.
+    const auto candidate = std::lower_bound(
+        sortedValues_.begin(),
+        sortedValues_.end(),
+        min.value(),
+        [](const std::string& value, std::string_view bound) {
+          return std::string_view(value).compare(bound) < 0;
+        });
+    return candidate != sortedValues_.end() && max->compare(*candidate) >= 0;
+  }
+
   return true;
 }
 
@@ -1290,13 +1327,10 @@ bool NegatedBytesRange::testBytesRange(
     return testBytes(min->data(), min->length());
   }
 
-  // if both min and max are within the negated range then reject
-  if (!testBytes(min->data(), min->length()) &&
-      !testBytes(max->data(), max->length())) {
-    return false;
-  }
-
-  return true;
+  // Missing endpoints can reach here only on unbounded sides of the rejected
+  // range. Any present endpoint outside that range may match.
+  return (min && testBytes(min->data(), min->length())) ||
+      (max && testBytes(max->data(), max->length()));
 }
 
 std::unique_ptr<Filter> NegatedBytesRange::toMultiRange() const {
@@ -1480,8 +1514,9 @@ bool MultiRange::testBytesRange(
     return true;
   }
 
+  // Only the outer filter determines whether NULL can match.
   for (const auto& filter : filters_) {
-    if (filter->testBytesRange(min, max, hasNull)) {
+    if (filter->testBytesRange(min, max, false)) {
       return true;
     }
   }

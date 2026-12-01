@@ -50,10 +50,20 @@ class ColumnChunkMetaDataPtr {
   bool hasIndexPage() const;
 
   /// Return the ColumnChunk statistics. Timestamp columns require
-  /// convertedType and logicalType to produce min/max statistics.
+  /// convertedType and logicalType to produce min/max statistics. Byte columns
+  /// require modern bounds and type-defined ordering to expose string bounds.
   std::unique_ptr<dwio::common::ColumnStatistics> getColumnStatistics(
       const TypePtr type,
       int64_t numRows,
+      std::optional<thrift::ConvertedType> convertedType = std::nullopt,
+      const std::optional<thrift::LogicalType>& logicalType = std::nullopt);
+
+  /// Supplies the file's column order. The overload without this information
+  /// conservatively omits string bounds.
+  std::unique_ptr<dwio::common::ColumnStatistics> getColumnStatistics(
+      const TypePtr type,
+      int64_t numRows,
+      bool hasTypeDefinedColumnOrder,
       std::optional<thrift::ConvertedType> convertedType = std::nullopt,
       const std::optional<thrift::LogicalType>& logicalType = std::nullopt);
 
@@ -176,6 +186,10 @@ class FileMetaDataPtr {
 
   /// The number of row groups in the file.
   int numRowGroups() const;
+
+  /// Returns whether the leaf column declares type-defined statistics ordering.
+  /// Uses the column chunk index, not the schema node id.
+  bool hasTypeDefinedColumnOrder(uint32_t column) const;
 
   /// Return the RowGroupMetaData pointer of the corresponding row group index.
   RowGroupMetaDataPtr rowGroup(int index) const;
