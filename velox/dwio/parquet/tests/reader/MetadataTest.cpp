@@ -131,6 +131,55 @@ TEST(MetadataTest, columnChunkAccountsStatisticsHeapOnly) {
   EXPECT_EQ(estimateColumnSize(column), expected);
 }
 
+TEST(MetadataTest, stringStatisticsRequireTrustedBounds) {
+  struct Case {
+    std::optional<std::string> min;
+    std::optional<std::string> max;
+    bool typeOrder;
+    std::optional<std::string> expectedMin;
+    std::optional<std::string> expectedMax;
+  };
+  const std::vector<Case> cases = {
+      {"m", "n", true, "m", "n"},
+      {"m", "n", false, std::nullopt, std::nullopt},
+      {std::nullopt, std::nullopt, true, std::nullopt, std::nullopt},
+      {"n", "m", true, std::nullopt, std::nullopt},
+      {"", "n", true, "", "n"},
+      {"m", std::nullopt, true, "m", std::nullopt},
+      {std::nullopt, "n", true, std::nullopt, "n"},
+  };
+  for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+    for (const auto physicalType :
+         {thrift::Type::BYTE_ARRAY, thrift::Type::FIXED_LEN_BYTE_ARRAY}) {
+      for (const auto& testCase : cases) {
+        thrift::ColumnChunk column;
+        auto& metadata = column.meta_data().ensure();
+        metadata.type() = physicalType;
+        auto& stats = metadata.statistics().ensure();
+        stats.min() = "legacy-min";
+        stats.max() = "legacy-max";
+        stats.null_count() = 1;
+        if (testCase.min) {
+          stats.min_value() = *testCase.min;
+        }
+        if (testCase.max) {
+          stats.max_value() = *testCase.max;
+        }
+        auto result = ColumnChunkMetaDataPtr(&column).getColumnStatistics(
+            type, 3, testCase.typeOrder);
+        const auto* strings =
+            dynamic_cast<const dwio::common::StringColumnStatistics*>(
+                result.get());
+        ASSERT_NE(strings, nullptr);
+        EXPECT_EQ(strings->getMinimum(), testCase.expectedMin);
+        EXPECT_EQ(strings->getMaximum(), testCase.expectedMax);
+        EXPECT_EQ(strings->getNumberOfValues(), 2);
+        EXPECT_EQ(strings->hasNull(), true);
+      }
+    }
+  }
+}
+
 // Statistics with no isset must contribute nothing beyond sizeof(CC).
 TEST(MetadataTest, columnChunkSkipsStatisticsWhenNotSet) {
   thrift::ColumnChunk column;
