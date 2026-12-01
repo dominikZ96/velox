@@ -430,6 +430,16 @@ bool ColumnChunkMetaDataPtr::hasStatistics() const {
           .has_value();
 }
 
+bool ColumnChunkMetaDataPtr::hasMinMaxValues() const {
+  if (!hasStatistics()) {
+    return false;
+  }
+  const auto& metaData =
+      apache::thrift::can_throw(*thriftColumnChunkPtr(ptr_)->meta_data());
+  const auto& stats = apache::thrift::can_throw(*metaData.statistics());
+  return stats.min_value().has_value() && stats.max_value().has_value();
+}
+
 bool ColumnChunkMetaDataPtr::hasDictionaryPageOffset() const {
   return hasMetadata() &&
       apache::thrift::can_throw(thriftColumnChunkPtr(ptr_)->meta_data())
@@ -629,6 +639,12 @@ int64_t FileMetaDataPtr::numRows() const {
 
 int FileMetaDataPtr::numRowGroups() const {
   return thriftFileMetaDataPtr(ptr_)->row_groups()->size();
+}
+
+bool FileMetaDataPtr::hasTypeDefinedColumnOrder(uint32_t column) const {
+  auto orders = thriftFileMetaDataPtr(ptr_)->column_orders();
+  return orders.has_value() && column < orders->size() &&
+      orders->at(column).getType() == thrift::ColumnOrder::Type::TYPE_ORDER;
 }
 
 int64_t FileMetaDataPtr::keyValueMetadataSize() const {

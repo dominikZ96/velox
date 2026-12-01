@@ -32,6 +32,19 @@ namespace facebook::velox::parquet {
 class ParquetConfig {
  public:
   VELOX_FORMAT_CONFIG(
+      kVarcharInRowGroupPruningThresholdSession,
+      kVarcharInRowGroupPruningThreshold,
+      varcharInRowGroupPruningThreshold,
+      "varchar_in_row_group_pruning_threshold",
+      "varchar-in-row-group-pruning-threshold",
+      uint32_t,
+      10,
+      "Maximum number of distinct VARCHAR IN values checked individually to "
+      "skip row groups using string statistics. Zero disables this additional "
+      "pruning; larger lists use the existing statistics checks. Row-level "
+      "filtering, NOT IN, and VARBINARY are unaffected.")
+
+  VELOX_FORMAT_CONFIG(
       kFooterSpeculativeIoSizeSession,
       kFooterSpeculativeIoSize,
       footerSpeculativeIoSize,
@@ -280,6 +293,9 @@ class ParquetConfig {
   static void registerProperties(
       std::vector<config::ConfigProperty>& properties,
       std::string_view sessionPrefix) {
+    dwio::common::registerFormatConfigProperty<
+        kVarcharInRowGroupPruningThresholdSessionProperty>(
+        properties, sessionPrefix);
     dwio::common::registerFormatConfigProperty<
         kFooterSpeculativeIoSizeSessionProperty>(properties, sessionPrefix);
     dwio::common::registerFormatConfigProperty<
