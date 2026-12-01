@@ -42,6 +42,16 @@ class ReaderBase;
 /// Carries Parquet-specific options through the common reader interface.
 class ParquetReaderOptions : public dwio::common::FormatSpecificOptions {
  public:
+  /// Sets the maximum distinct VARCHAR IN candidates checked per row group.
+  /// Zero disables the additional pruning.
+  void setVarcharInRowGroupPruningThreshold(uint32_t value) {
+    varcharInRowGroupPruningThreshold_ = value;
+  }
+
+  uint32_t varcharInRowGroupPruningThreshold() const {
+    return varcharInRowGroupPruningThreshold_;
+  }
+
   /// Speculative tail-read size in bytes for reading Parquet footers.
   uint64_t footerSpeculativeIoSize{
       ParquetConfig::kFooterSpeculativeIoSizeSessionProperty::defaultValue};
@@ -71,6 +81,10 @@ class ParquetReaderOptions : public dwio::common::FormatSpecificOptions {
   }
 
  private:
+  uint32_t varcharInRowGroupPruningThreshold_{
+      ParquetConfig::kVarcharInRowGroupPruningThresholdSessionProperty::
+          defaultValue};
+
   /// Allows reading INT32 physical columns as narrower integer types.
   bool allowInt32Narrowing_{
       ParquetConfig::kAllowInt32NarrowingSessionProperty::defaultValue};

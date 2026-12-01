@@ -15,7 +15,11 @@
  */
 
 #include <arrow/io/file.h>
+#include <folly/Conv.h>
 #include <gmock/gmock.h>
+#include <thrift/lib/cpp2/protocol/Serializer.h>
+#include <algorithm>
+#include <functional>
 #include <numeric>
 
 #include "velox/common/Casts.h"
@@ -59,7 +63,8 @@ class ParquetReaderTest : public ParquetTestBase {
         reader.fileMetaData(),
         readerOptions.sessionTimezone(),
         TimestampPrecision::kMilliseconds,
-        /*nullStructIfAllFieldsMissing=*/false);
+        /*nullStructIfAllFieldsMissing=*/false,
+        /*varcharInRowGroupPruningThreshold=*/0);
     auto rootReader = ParquetColumnReader::build(
         makeColumnReaderOptions(readerOptions),
         reader.rowType(),
@@ -107,6 +112,54 @@ class ParquetReaderTest : public ParquetTestBase {
     readerOptions.setFormatSpecificOptions(std::move(parquetOptions));
     return readerOptions;
   }
+
+  void assertReadWithRowGroupPruning(
+      dwio::common::RowReader& reader,
+      const RowVectorPtr& expected,
+      uint64_t expectedScannedRows,
+      bool skip) {
+    VectorPtr result = BaseVector::create(expected->type(), 0, leafPool_.get());
+    uint64_t scannedRows = 0;
+    vector_size_t outputRows = 0;
+    while (const auto rows = reader.next(100, result)) {
+      scannedRows += rows;
+      assertEqualVectorPart(expected, result, outputRows);
+      outputRows += result->size();
+    }
+    EXPECT_EQ(outputRows, expected->size());
+    EXPECT_EQ(scannedRows, expectedScannedRows);
+    RuntimeStats stats;
+    reader.updateRuntimeStats(stats);
+    EXPECT_EQ(stats.skippedStrides, skip ? 1 : 0);
+    EXPECT_EQ(stats.processedStrides, skip ? 0 : 1);
+  }
+
+  static void rewriteFooter(
+      std::string& contents,
+      const std::function<void(thrift::FileMetaData&)>& rewrite) {
+    ASSERT_GE(contents.size(), 8);
+    ASSERT_EQ(contents.substr(contents.size() - 4), "PAR1");
+    uint32_t footerSize = 0;
+    for (int i = 0; i < 4; ++i) {
+      footerSize |= static_cast<uint32_t>(
+                        static_cast<uint8_t>(contents[contents.size() - 8 + i]))
+          << (8 * i);
+    }
+    ASSERT_LE(footerSize, contents.size() - 8);
+    const auto footerOffset = contents.size() - 8 - footerSize;
+    thrift::FileMetaData footer;
+    thrift::deserialize(
+        &footer, std::string_view(contents).substr(footerOffset, footerSize));
+    rewrite(footer);
+    const auto encoded =
+        apache::thrift::CompactSerializer::serialize<std::string>(footer);
+    contents.resize(footerOffset);
+    contents.append(encoded);
+    for (int i = 0; i < 4; ++i) {
+      contents.push_back(static_cast<char>(encoded.size() >> (8 * i)));
+    }
+    contents.append("PAR1");
+  }
 };
 
 TEST_F(ParquetReaderTest, createFormatOptions) {
@@ -124,6 +177,63 @@ TEST_F(ParquetReaderTest, createFormatOptions) {
       factory.createFormatOptions(connectorConfig, session));
   EXPECT_TRUE(parquetOptions->allowInt32Narrowing());
   EXPECT_EQ(parquetOptions->footerMemoryTrackingThreshold(), 1);
+}
+
+TEST_F(ParquetReaderTest, varcharInRowGroupPruningThresholdConfig) {
+  ParquetReaderFactory factory;
+  const config::ConfigBase empty({});
+  const auto read = [&](const config::ConfigBase& connector,
+                        const config::ConfigBase& session) {
+    return checkedPointerCast<ParquetReaderOptions>(
+               factory.createFormatOptions(connector, session))
+        ->varcharInRowGroupPruningThreshold();
+  };
+  EXPECT_EQ(read(empty, empty), 10);
+  const config::ConfigBase connector(
+      {{std::string(ParquetConfig::kVarcharInRowGroupPruningThreshold), "23"}});
+  EXPECT_EQ(read(connector, empty), 23);
+  for (const auto value : {"0", "1", "10"}) {
+    const config::ConfigBase session(
+        {{std::string(ParquetConfig::kVarcharInRowGroupPruningThresholdSession),
+          value}});
+    EXPECT_EQ(read(connector, session), std::stoul(value));
+  }
+  const auto assertInvalidConfig = [&](const config::ConfigBase& connector,
+                                       const config::ConfigBase& session,
+                                       const std::string& message) {
+    try {
+      read(connector, session);
+      FAIL() << "Expected an invalid unsigned integer configuration";
+    } catch (const folly::ConversionError& error) {
+      EXPECT_THAT(error.what(), testing::HasSubstr(message));
+    }
+  };
+  for (const auto& [value, message] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"-1", "Non-digit character found"},
+           {"invalid", "Non-digit character found"},
+           {"4294967296", "Overflow during conversion"}}) {
+    const config::ConfigBase session(
+        std::unordered_map<std::string, std::string>{
+            {ParquetConfig::kVarcharInRowGroupPruningThresholdSession, value}});
+    assertInvalidConfig(empty, session, message);
+    const config::ConfigBase invalidConnector(
+        std::unordered_map<std::string, std::string>{
+            {ParquetConfig::kVarcharInRowGroupPruningThreshold, value}});
+    assertInvalidConfig(invalidConnector, empty, message);
+    const config::ConfigBase overrideSession(
+        {{std::string(ParquetConfig::kVarcharInRowGroupPruningThresholdSession),
+          "1"}});
+    EXPECT_EQ(read(invalidConnector, overrideSession), 1);
+  }
+  std::vector<config::ConfigProperty> properties;
+  ParquetConfig::registerProperties(properties, "parquet_");
+  const auto property =
+      std::find_if(properties.begin(), properties.end(), [](const auto& entry) {
+        return entry.name == "parquet_varchar_in_row_group_pruning_threshold";
+      });
+  ASSERT_NE(property, properties.end());
+  EXPECT_EQ(property->defaultValue, "10");
 }
 
 TEST_F(ParquetReaderTest, parseSample) {
@@ -1612,6 +1722,437 @@ TEST_F(ParquetReaderTest, varcharFilters) {
   assertReadWithFilters(
       "nation.parquet", rowType, std::move(filters), expected);
   filters.clear();
+}
+
+TEST_F(ParquetReaderTest, varcharInFilterRowGroupPruning) {
+  const auto rowType = ROW({"name"}, {VARCHAR()});
+  const auto input =
+      makeRowVector({"name"}, {makeFlatVector<std::string>({"m", "mm", "n"})});
+
+  struct FilterCase {
+    std::vector<std::string> values;
+    std::vector<std::string> expected;
+  };
+  const std::vector<FilterCase> cases = {
+      // The row group's [m, n] lies in a gap of the IN set's [a, z].
+      {{"a", "z"}, {}},
+      // Preserve matches at both inclusive boundaries and in the interior.
+      {{"a", "m"}, {"m"}},
+      {{"n", "z"}, {"n"}},
+      {{"a", "mm"}, {"mm"}},
+  };
+
+  for (const bool dictionary : {false, true}) {
+    SCOPED_TRACE(fmt::format("dictionary={}", dictionary));
+    ParquetWriterOptions writerOptions;
+    writerOptions.enableDictionary = dictionary;
+    const auto* sink = write(input, writerOptions);
+
+    for (const uint32_t threshold : {0, 1, 2, 10, 2002}) {
+      SCOPED_TRACE(fmt::format("threshold={}", threshold));
+      for (const bool largeList : {false, true}) {
+        SCOPED_TRACE(fmt::format("largeList={}", largeList));
+        for (const auto& testCase : cases) {
+          SCOPED_TRACE(
+              fmt::format(
+                  "IN ({}, {})", testCase.values[0], testCase.values[1]));
+          config::ConfigBase connectorConfig({});
+          config::ConfigBase session(
+              std::unordered_map<std::string, std::string>{
+                  {ParquetConfig::kVarcharInRowGroupPruningThresholdSession,
+                   std::to_string(threshold)}});
+          auto readerOptions = makeDefaultReaderOptions();
+          readerOptions.setFormatSpecificOptions(
+              ParquetReaderFactory{}.createFormatOptions(
+                  connectorConfig, session));
+          auto reader = createReaderInMemory(*sink, readerOptions);
+          const auto metadata = reader->fileMetaData();
+          ASSERT_EQ(metadata.numRowGroups(), 1);
+          ASSERT_EQ(metadata.numRows(), 3);
+          auto column = metadata.rowGroup(0).columnChunk(0);
+          ASSERT_TRUE(column.hasStatistics());
+          ASSERT_EQ(column.getColumnMetadataStatsMinValue(), "m");
+          ASSERT_EQ(column.getColumnMetadataStatsMaxValue(), "n");
+          EXPECT_EQ(column.hasDictionaryPageOffset(), dictionary);
+
+          auto values = testCase.values;
+          // The threshold counts distinct values, not duplicate input entries.
+          values.push_back(values.front());
+          if (largeList) {
+            for (int i = 0; i < 1000; ++i) {
+              values.push_back(fmt::format("a{:04}", i));
+              values.push_back(fmt::format("z{:04}", i));
+            }
+          }
+          auto scanSpec = makeScanSpec(rowType);
+          scanSpec->getOrCreateChild(Subfield("name"))
+              ->setFilter(std::make_unique<BytesValues>(values, false));
+          auto rowOptions = makeRowReaderOpts(rowType);
+          rowOptions.setScanSpec(scanSpec);
+          auto rowReader = reader->createRowReader(rowOptions);
+          const auto expected = makeRowVector(
+              {"name"}, {makeFlatVector<std::string>(testCase.expected)});
+
+          const bool skip = testCase.expected.empty() && threshold > 0 &&
+              (largeList ? 2002 : 2) <= threshold;
+          assertReadWithRowGroupPruning(
+              *rowReader, expected, skip ? 0 : 3, skip);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(ParquetReaderTest, varcharInFilterRowGroupPruningNullsAndMultiRange) {
+  const auto rowType = ROW({"name"}, {VARCHAR()});
+  for (const bool dictionary : {false, true}) {
+    ParquetWriterOptions writerOptions;
+    writerOptions.enableDictionary = dictionary;
+    const auto input = makeRowVector(
+        {"name"},
+        {makeNullableFlatVector<std::string>({"m", std::nullopt, "n"})});
+    const auto* sink = write(input, writerOptions);
+    for (const bool multiRange : {false, true}) {
+      for (const bool nullAllowed : {false, true}) {
+        auto reader = createReaderInMemory(*sink);
+        auto scanSpec = makeScanSpec(rowType);
+        std::unique_ptr<Filter> filter;
+        if (multiRange) {
+          std::vector<std::unique_ptr<Filter>> children;
+          // Child NULL flags must be ignored by the outer MultiRange.
+          children.push_back(
+              std::make_unique<BytesValues>(
+                  std::vector<std::string>{"a", "z"}, true));
+          children.push_back(exec::equal(std::string("zz")));
+          filter =
+              std::make_unique<MultiRange>(std::move(children), nullAllowed);
+        } else {
+          filter = std::make_unique<BytesValues>(
+              std::vector<std::string>{"a", "z"}, nullAllowed);
+        }
+        scanSpec->getOrCreateChild(Subfield("name"))
+            ->setFilter(std::move(filter));
+        auto rowOptions = makeRowReaderOpts(rowType);
+        rowOptions.setScanSpec(scanSpec);
+        auto rowReader = reader->createRowReader(rowOptions);
+        const auto expected = makeRowVector(
+            {"name"},
+            {makeNullableFlatVector<std::string>(
+                nullAllowed
+                    ? std::vector<std::optional<std::string>>{std::nullopt}
+                    : std::vector<std::optional<std::string>>{})});
+        assertReadWithRowGroupPruning(
+            *rowReader, expected, nullAllowed ? 3 : 0, !nullAllowed);
+      }
+    }
+  }
+}
+
+TEST_F(ParquetReaderTest, varcharInFilterRowGroupPruningBinaryOrder) {
+  const auto rowType = ROW({"name"}, {VARCHAR()});
+  struct Case {
+    std::vector<std::string> input;
+    std::vector<std::string> values;
+  };
+  const std::vector<Case> cases = {
+      {{std::string("a\0m", 3), std::string("a\0n", 3)},
+       {std::string("a\0a", 3), std::string("a\0z", 3)}},
+      {{std::string(1, '\x7f'), std::string(1, '\x80')},
+       {std::string(1, '\x01'), std::string(1, '\xff')}},
+      {{"aa", "ab"}, {"", "z"}},
+  };
+  for (const auto& testCase : cases) {
+    for (const bool dictionary : {false, true}) {
+      ParquetWriterOptions writerOptions;
+      writerOptions.enableDictionary = dictionary;
+      const auto* sink = write(
+          makeRowVector(
+              {"name"}, {makeFlatVector<std::string>(testCase.input)}),
+          writerOptions);
+      for (const bool boundaryMatch : {false, true}) {
+        auto reader = createReaderInMemory(*sink);
+        auto scanSpec = makeScanSpec(rowType);
+        auto values = testCase.values;
+        if (boundaryMatch) {
+          values.push_back(testCase.input.front());
+        }
+        scanSpec->getOrCreateChild(Subfield("name"))
+            ->setFilter(std::make_unique<BytesValues>(values, false));
+        auto rowOptions = makeRowReaderOpts(rowType);
+        rowOptions.setScanSpec(scanSpec);
+        auto rowReader = reader->createRowReader(rowOptions);
+        const auto expected = makeRowVector(
+            {"name"},
+            {makeFlatVector<std::string>(
+                boundaryMatch ? std::vector<std::string>{testCase.input.front()}
+                              : std::vector<std::string>{})});
+        assertReadWithRowGroupPruning(
+            *rowReader, expected, boundaryMatch ? 2 : 0, !boundaryMatch);
+      }
+    }
+  }
+}
+
+TEST_F(
+    ParquetReaderTest,
+    varcharInFilterRowGroupPruningStatisticsCompatibility) {
+  enum class Bounds { kModern, kLegacy, kMissingMin, kMissingMax };
+  enum class Order { kTypeDefined, kMissing, kUndefined, kShort };
+  struct Case {
+    const char* name;
+    std::vector<std::optional<std::string>> rows;
+    std::vector<std::string> values;
+    std::string min;
+    std::string max;
+    Bounds bounds;
+    Order order;
+    bool skip;
+    bool nullAllowed{false};
+  };
+  const std::string highByte(1, '\xe4');
+  const std::string lastByte(1, '\xff');
+  const std::vector<Case> cases = {
+      {"modern",
+       {"m", "n"},
+       {"a", "z"},
+       "m",
+       "n",
+       Bounds::kModern,
+       Order::kTypeDefined,
+       true},
+      {"legacy",
+       {"m", "n"},
+       {"a", "z"},
+       "m",
+       "n",
+       Bounds::kLegacy,
+       Order::kMissing,
+       false},
+      {"legacyWithColumnOrder",
+       {"m", "n"},
+       {"a", "z"},
+       "m",
+       "n",
+       Bounds::kLegacy,
+       Order::kTypeDefined,
+       false},
+      {"signedReversed",
+       {"a", highByte},
+       {"a", lastByte},
+       highByte,
+       "a",
+       Bounds::kLegacy,
+       Order::kMissing,
+       false},
+      // The unsigned bounds are ordered, but still exclude the actual "aa".
+      {"signedOrdered",
+       {"a中", "aa", "b"},
+       {"aa", "c"},
+       "a中",
+       "b",
+       Bounds::kLegacy,
+       Order::kTypeDefined,
+       false},
+      {"modernReversed",
+       {"a", highByte},
+       {"a", lastByte},
+       highByte,
+       "a",
+       Bounds::kModern,
+       Order::kTypeDefined,
+       false},
+      {"missingMin",
+       {"m", "n"},
+       {"a", "z"},
+       "m",
+       "n",
+       Bounds::kMissingMin,
+       Order::kTypeDefined,
+       false},
+      {"missingMax",
+       {"m", "n"},
+       {"a", "z"},
+       "m",
+       "n",
+       Bounds::kMissingMax,
+       Order::kTypeDefined,
+       false},
+      {"missingOrder",
+       {"m", "n"},
+       {"a", "z"},
+       "m",
+       "n",
+       Bounds::kModern,
+       Order::kMissing,
+       false},
+      {"undefinedOrder",
+       {"m", "n"},
+       {"a", "z"},
+       "m",
+       "n",
+       Bounds::kModern,
+       Order::kUndefined,
+       false},
+      {"shortOrder",
+       {"m", "n"},
+       {"a", "z"},
+       "m",
+       "n",
+       Bounds::kModern,
+       Order::kShort,
+       false},
+      {"emptyString",
+       {"", "b"},
+       {"", "c"},
+       "",
+       "b",
+       Bounds::kModern,
+       Order::kTypeDefined,
+       false},
+      {"legacyNull",
+       {"a中", "aa", "b", std::nullopt},
+       {"aa", "c"},
+       "a中",
+       "b",
+       Bounds::kLegacy,
+       Order::kTypeDefined,
+       false,
+       true},
+      {"modernNull",
+       {"m", "n", std::nullopt},
+       {"a", "z"},
+       "m",
+       "n",
+       Bounds::kModern,
+       Order::kTypeDefined,
+       false,
+       true},
+  };
+
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    for (const bool dictionary : {false, true}) {
+      SCOPED_TRACE(fmt::format("dictionary={}", dictionary));
+      // Use the second leaf column (schema id 2, column index 1) to verify
+      // that column_orders is indexed by leaf columns, not schema nodes.
+      const auto input = makeRowVector(
+          {"id", "name"},
+          {makeFlatVector<int64_t>(
+               testCase.rows.size(), [](auto i) { return i; }),
+           makeNullableFlatVector<std::string>(testCase.rows)});
+      ParquetWriterOptions writerOptions;
+      writerOptions.enableDictionary = dictionary;
+      const auto* sink = write(input, writerOptions);
+      std::string contents(sink->data(), sink->size());
+      rewriteFooter(contents, [&](thrift::FileMetaData& footer) {
+        ASSERT_EQ(footer.row_groups()->size(), 1);
+        auto& stats = footer.row_groups()
+                          ->at(0)
+                          .columns()
+                          ->at(1)
+                          .meta_data()
+                          ->statistics()
+                          .value();
+        // Rewrite only the footer: the actual plain/dictionary data pages
+        // remain intact. Version 1.9.0 is not rejected by the existing writer
+        // guard.
+        footer.created_by() = "parquet-mr version 1.9.0";
+        stats.min() = testCase.min;
+        stats.max() = testCase.max;
+        stats.min_value().reset();
+        stats.max_value().reset();
+        if (testCase.bounds == Bounds::kModern ||
+            testCase.bounds == Bounds::kMissingMax) {
+          stats.min_value() = testCase.min;
+        }
+        if (testCase.bounds == Bounds::kModern ||
+            testCase.bounds == Bounds::kMissingMin) {
+          stats.max_value() = testCase.max;
+        }
+        footer.column_orders().reset();
+        if (testCase.order != Order::kMissing) {
+          auto& orders = footer.column_orders().ensure();
+          orders.resize(testCase.order == Order::kShort ? 1 : 2);
+          // Leave column 0 unspecified so using the wrong index fails the test.
+          if (testCase.order == Order::kTypeDefined) {
+            orders[1].set_TYPE_ORDER();
+          }
+        }
+      });
+
+      for (const uint32_t threshold : {0, 10}) {
+        SCOPED_TRACE(fmt::format("threshold={}", threshold));
+        auto options = makeDefaultReaderOptions();
+        auto parquetOptions = std::make_shared<ParquetReaderOptions>();
+        parquetOptions->setVarcharInRowGroupPruningThreshold(threshold);
+        options.setFormatSpecificOptions(parquetOptions);
+        auto reader = std::make_unique<ParquetReader>(
+            std::make_unique<BufferedInput>(
+                std::make_shared<InMemoryReadFile>(contents),
+                FileIoContext{.pool = &options.memoryPool()}),
+            options);
+        const auto metadata = reader->fileMetaData();
+        EXPECT_EQ(
+            metadata.rowGroup(0).columnChunk(1).hasMinMaxValues(),
+            testCase.bounds == Bounds::kModern);
+        EXPECT_EQ(
+            metadata.hasTypeDefinedColumnOrder(1),
+            testCase.order == Order::kTypeDefined);
+        EXPECT_FALSE(metadata.hasTypeDefinedColumnOrder(2));
+        const bool skip = threshold > 0 && testCase.skip;
+
+        // Exercise the metadataFilters path independently of ScanSpec::filter.
+        BytesValues filter(testCase.values, testCase.nullAllowed);
+        ScanSpec metadataSpec("name");
+        metadataSpec.addMetadataFilter(nullptr, &filter);
+        ColumnRuntimeStats columnStats(TypeKind::VARCHAR);
+        ParquetData data(
+            reader->typeWithId()->childAt(1),
+            metadata,
+            *leafPool_,
+            columnStats,
+            nullptr,
+            threshold);
+        FormatData::FilterRowGroupsResult metadataResult;
+        data.filterRowGroups(
+            metadataSpec,
+            testCase.rows.size(),
+            ParquetStatsContext(SemanticVersion("parquet-mr", 1, 9, 0)),
+            metadataResult);
+        ASSERT_EQ(metadataResult.metadataFilterResults.size(), 1);
+        EXPECT_EQ(
+            bits::isBitSet(
+                metadataResult.metadataFilterResults[0].second.data(), 0),
+            skip);
+        EXPECT_FALSE(bits::isBitSet(metadataResult.filterResult.data(), 0));
+
+        auto scanSpec = makeScanSpec(input->rowType());
+        scanSpec->getOrCreateChild(Subfield("name"))->setFilter(filter.clone());
+        auto rowOptions = makeRowReaderOpts(input->rowType());
+        rowOptions.setScanSpec(scanSpec);
+        auto rowReader = reader->createRowReader(rowOptions);
+        std::vector<int64_t> expectedIds;
+        std::vector<std::optional<std::string>> expectedNames;
+        for (int i = 0; i < testCase.rows.size(); ++i) {
+          const auto& value = testCase.rows[i];
+          if ((!value && testCase.nullAllowed) ||
+              (value &&
+               std::find(
+                   testCase.values.begin(), testCase.values.end(), *value) !=
+                   testCase.values.end())) {
+            expectedIds.push_back(i);
+            expectedNames.push_back(value);
+          }
+        }
+        const auto expected = makeRowVector(
+            {"id", "name"},
+            {makeFlatVector<int64_t>(expectedIds),
+             makeNullableFlatVector<std::string>(expectedNames)});
+        assertReadWithRowGroupPruning(
+            *rowReader, expected, skip ? 0 : testCase.rows.size(), skip);
+      }
+    }
+  }
 }
 
 TEST_F(ParquetReaderTest, readDifferentEncodingsWithFilter) {

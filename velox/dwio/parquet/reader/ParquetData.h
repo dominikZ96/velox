@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/parquet/reader/Metadata.h"
 #include "velox/dwio/parquet/reader/PageReader.h"
@@ -38,12 +40,14 @@ class ParquetParams : public dwio::common::FormatParams {
       const FileMetaDataPtr metaData,
       const tz::TimeZone* sessionTimezone,
       TimestampPrecision timestampPrecision,
-      bool nullStructIfAllFieldsMissing)
+      bool nullStructIfAllFieldsMissing,
+      uint32_t varcharInRowGroupPruningThreshold)
       : FormatParams(pool, stats),
         metaData_(metaData),
         sessionTimezone_(sessionTimezone),
         timestampPrecision_(timestampPrecision),
-        nullStructIfAllFieldsMissing_(nullStructIfAllFieldsMissing) {}
+        nullStructIfAllFieldsMissing_(nullStructIfAllFieldsMissing),
+        varcharInRowGroupPruningThreshold_(varcharInRowGroupPruningThreshold) {}
   std::unique_ptr<dwio::common::FormatData> toFormatData(
       const std::shared_ptr<const dwio::common::TypeWithId>& type,
       const common::ScanSpec& scanSpec) override;
@@ -65,6 +69,7 @@ class ParquetParams : public dwio::common::FormatParams {
   const tz::TimeZone* sessionTimezone_;
   const TimestampPrecision timestampPrecision_;
   const bool nullStructIfAllFieldsMissing_;
+  const uint32_t varcharInRowGroupPruningThreshold_;
 };
 
 /// Format-specific data created for each leaf column of a Parquet rowgroup.
@@ -75,7 +80,8 @@ class ParquetData : public dwio::common::FormatData {
       const FileMetaDataPtr fileMetadataPtr,
       memory::MemoryPool& pool,
       dwio::common::ColumnRuntimeStats& stats,
-      const tz::TimeZone* sessionTimezone)
+      const tz::TimeZone* sessionTimezone,
+      uint32_t varcharInRowGroupPruningThreshold)
       : pool_(pool),
         type_(std::static_pointer_cast<const ParquetTypeWithId>(type)),
         fileMetaDataPtr_(fileMetadataPtr),
@@ -83,7 +89,12 @@ class ParquetData : public dwio::common::FormatData {
         maxRepeat_(type_->maxRepeat_),
         rowsInRowGroup_(-1),
         stats_(stats),
-        sessionTimezone_(sessionTimezone) {}
+        sessionTimezone_(sessionTimezone),
+        varcharInRowGroupPruningThreshold_(varcharInRowGroupPruningThreshold),
+        hasTypeDefinedColumnOrder_(
+            varcharInRowGroupPruningThreshold > 0 &&
+            type_->type()->kind() == TypeKind::VARCHAR &&
+            fileMetaDataPtr_.hasTypeDefinedColumnOrder(type_->column())) {}
 
   /// Prepares to read data for 'index'th row group.
   void enqueueRowGroup(uint32_t index, dwio::common::BufferedInput& input);
@@ -241,6 +252,9 @@ class ParquetData : public dwio::common::FormatData {
   int64_t rowsInRowGroup_;
   dwio::common::ColumnRuntimeStats& stats_;
   const tz::TimeZone* sessionTimezone_;
+  const uint32_t varcharInRowGroupPruningThreshold_;
+  // Whether this file's leaf column declares type-defined statistics ordering.
+  const bool hasTypeDefinedColumnOrder_;
   std::unique_ptr<PageReader> reader_;
 
   // Nulls derived from leaf repdefs for non-leaf readers.

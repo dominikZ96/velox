@@ -258,6 +258,9 @@ ParquetReaderFactory::createFormatOptions(
     const config::ConfigBase& connectorConfig,
     const config::ConfigBase& session) const {
   auto options = std::make_shared<ParquetReaderOptions>();
+  options->setVarcharInRowGroupPruningThreshold(
+      ParquetConfig::varcharInRowGroupPruningThreshold(
+          connectorConfig, session));
   options->footerSpeculativeIoSize =
       ParquetConfig::footerSpeculativeIoSize(connectorConfig, session);
   options->setAllowInt32Narrowing(
@@ -308,6 +311,10 @@ class ReaderBase {
 
   const std::shared_ptr<const dwio::common::TypeWithId>& schemaWithId() {
     return schemaWithId_;
+  }
+
+  uint32_t varcharInRowGroupPruningThreshold() const {
+    return parquetReaderOptions_.varcharInRowGroupPruningThreshold();
   }
 
   bool nullStructIfAllFieldsMissing() const {
@@ -1670,7 +1677,8 @@ class ParquetRowReader::Impl {
         readerBase_->fileMetaData(),
         readerBase->sessionTimezone(),
         options_.timestampPrecision(),
-        readerBase_->nullStructIfAllFieldsMissing());
+        readerBase_->nullStructIfAllFieldsMissing(),
+        readerBase_->varcharInRowGroupPruningThreshold());
     requestedType_ = options_.requestedType() ? options_.requestedType()
                                               : readerBase_->schema();
     columnReader_ = ParquetColumnReader::build(

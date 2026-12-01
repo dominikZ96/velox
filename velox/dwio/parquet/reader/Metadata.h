@@ -35,6 +35,10 @@ class ColumnChunkMetaDataPtr {
   /// Check the presence of statistics in the ColumnChunk metadata.
   bool hasStatistics() const;
 
+  /// True if both modern bounds (min_value and max_value) are present.
+  /// The deprecated min/max fields do not use the column's declared order.
+  bool hasMinMaxValues() const;
+
   /// Check the presence of the dictionary page offset in ColumnChunk metadata.
   bool hasDictionaryPageOffset() const;
 
@@ -176,6 +180,11 @@ class FileMetaDataPtr {
 
   /// The number of row groups in the file.
   int numRowGroups() const;
+
+  /// Whether a leaf column has type-defined statistics ordering. The index is
+  /// the column chunk index, not the schema node id. Missing entries return
+  /// false.
+  bool hasTypeDefinedColumnOrder(uint32_t column) const;
 
   /// Return the RowGroupMetaData pointer of the corresponding row group index.
   RowGroupMetaDataPtr rowGroup(int index) const;

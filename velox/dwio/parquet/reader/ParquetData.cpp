@@ -20,6 +20,44 @@
 #include "velox/dwio/parquet/reader/ParquetStatsContext.h"
 
 namespace facebook::velox::parquet {
+namespace {
+
+// Requires the filter's statistics check to have passed. MultiRange is an OR
+// and ignores its children's NULL flags.
+bool stringInRangeMayMatch(
+    const common::Filter& filter,
+    std::string_view min,
+    std::string_view max,
+    bool mayHaveNull,
+    uint32_t threshold) {
+  if (mayHaveNull && filter.testNull()) {
+    return true;
+  }
+  if (filter.kind() == common::FilterKind::kMultiRange) {
+    for (const auto& child : filter.as<common::MultiRange>()->filters()) {
+      if (child->testBytesRange(min, max, false) &&
+          stringInRangeMayMatch(*child, min, max, false, threshold)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (filter.kind() != common::FilterKind::kBytesValues) {
+    return true;
+  }
+  const auto& values = filter.as<common::BytesValues>()->values();
+  if (values.size() > threshold || min == max) {
+    return true;
+  }
+  for (const auto& value : values) {
+    if (min.compare(value) <= 0 && max.compare(value) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
 
 std::unique_ptr<dwio::common::FormatData> ParquetParams::toFormatData(
     const std::shared_ptr<const dwio::common::TypeWithId>& type,
@@ -29,7 +67,8 @@ std::unique_ptr<dwio::common::FormatData> ParquetParams::toFormatData(
       metaData_,
       pool(),
       columnStats(type->id(), type->type()->kind()),
-      sessionTimezone_);
+      sessionTimezone_,
+      varcharInRowGroupPruningThreshold_);
 }
 
 void ParquetData::filterRowGroups(
@@ -101,7 +140,37 @@ bool ParquetData::rowGroupMatches(
         rowGroup.numRows(),
         type_->convertedType_,
         type_->logicalType_);
-    return testFilter(filter, columnStats.get(), rowGroup.numRows(), type);
+    if (!testFilter(filter, columnStats.get(), rowGroup.numRows(), type)) {
+      return false;
+    }
+    if (varcharInRowGroupPruningThreshold_ == 0 ||
+        type->kind() != TypeKind::VARCHAR ||
+        (filter->kind() != common::FilterKind::kBytesValues &&
+         filter->kind() != common::FilterKind::kMultiRange)) {
+      return true;
+    }
+    // Deprecated min/max use signed byte ordering even when column_orders is
+    // present. Only refine modern bounds with known VARCHAR ordering.
+    if (!hasTypeDefinedColumnOrder_ || !columnChunk.hasMinMaxValues()) {
+      return true;
+    }
+    const auto* stringStats =
+        dynamic_cast<const dwio::common::StringColumnStatistics*>(
+            columnStats.get());
+    if (!stringStats || !stringStats->getMinimum().has_value() ||
+        !stringStats->getMaximum().has_value()) {
+      return true;
+    }
+    if (stringStats->getMinimum().value() > stringStats->getMaximum().value()) {
+      return true;
+    }
+    const auto count = stringStats->getNumberOfValues();
+    return stringInRangeMayMatch(
+        *filter,
+        stringStats->getMinimum().value(),
+        stringStats->getMaximum().value(),
+        !count.has_value() || count.value() < rowGroup.numRows(),
+        varcharInRowGroupPruningThreshold_);
   }
   return true;
 }

@@ -1134,6 +1134,15 @@ Parquet Options (prefix ``hive.parquet.``)
      - Type
      - Default Value
      - Description
+   * - ``varchar-in-row-group-pruning-threshold``
+     - integer
+     - 10
+     - Maximum number of distinct VARCHAR IN values checked individually to
+       skip row groups using string statistics. Zero disables this additional
+       pruning; larger lists use the existing statistics checks. Row-level
+       filtering, NOT IN, and VARBINARY are unaffected.
+       Session: ``parquet_varchar_in_row_group_pruning_threshold``.
+       The session value overrides the connector setting.
    * - ``footer-speculative-io-size``
      - integer
      - 256KB
