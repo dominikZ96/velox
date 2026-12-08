@@ -58,6 +58,7 @@ cmake -S . -B "$build" -G Ninja \
 
 cmake --build "$build" --parallel 2 --target \
   velox_type_test velox_dwio_parquet_reader_test \
+  velox_dwio_dwrf_reader_test velox_dwio_orc_reader_test \
   2>&1 | tee "$reports/build.log"
 
 status=0
@@ -71,6 +72,14 @@ status=0
     --gtest_filter=ParquetReaderTest.*:MetadataTest.*:ParquetSplitRowRangeTest.filter \
     "--gtest_output=xml:$reports/parquet-tests.xml"
 ) 2>&1 | tee "$reports/parquet-tests.log" || status=1
+
+for format in dwrf orc; do
+  (
+    cd "velox/dwio/$format/test"
+    "$build/velox/dwio/$format/test/velox_dwio_${format}_reader_test" \
+      "--gtest_output=xml:$reports/$format-tests.xml"
+  ) 2>&1 | tee "$reports/$format-tests.log" || status=1
+done
 
 # Fail if an empty filter or missing test suite silently skips validation.
 python3 - "$reports" <<'PY' || status=1
@@ -88,7 +97,17 @@ required = {
         "ParquetReaderTest.varcharFilters",
         "ParquetReaderTest.filterRowGroups",
     },
+    "dwrf-tests.xml": {"TestReader.alwaysTrueFilterKeepsNulls"},
+    "orc-tests.xml": {"OrcReaderTest.testOrcReaderSimple"},
 }
+# Other branches and main may not yet contain the new pruning regressions.
+# When present in the source, require them to complete successfully.
+for format, suite in (("dwrf", "TestReader"), ("orc", "OrcReaderTest")):
+    source = pathlib.Path(f"velox/dwio/{format}/test/ReaderTest.cpp").read_text()
+    test = "varcharInRowGroupPruning"
+    if f"TEST_F({suite}, {test})" in source:
+        required[f"{format}-tests.xml"].add(f"{suite}.{test}")
+
 for filename, names in required.items():
     root = ET.parse(reports / filename).getroot()
     passed = {
