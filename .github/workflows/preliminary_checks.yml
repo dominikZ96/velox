@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   pre-commit:
-    runs-on: 4-core-ubuntu
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,7 +48,7 @@ jobs:
     name: PR Title Format
     # A push event carries no pull request title to check.
     if: github.event_name == 'pull_request'
-    runs-on: 4-core-ubuntu
+    runs-on: ubuntu-22.04
     steps:
       - shell: python
         env:

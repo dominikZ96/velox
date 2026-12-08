@@ -61,7 +61,7 @@ jobs:
   # Lightweight decision job. Runs the fast-detect path inline.
   # ============================================================
   decide-mode:
-    runs-on: 4-core-ubuntu
+    runs-on: ubuntu-22.04
     outputs:
       mode: ${{ steps.final.outputs.mode }}
       needs_slow_prepare: ${{ steps.final.outputs.needs_slow_prepare }}
@@ -380,7 +380,7 @@ jobs:
   prepare-slow:
     needs: decide-mode
     if: needs.decide-mode.outputs.needs_slow_prepare == 'true'
-    runs-on: 8-core-ubuntu
+    runs-on: ubuntu-22.04
     container: ghcr.io/facebookincubator/velox-dev:adapters
     env:
       VELOX_DEPENDENCY_SOURCE: SYSTEM
