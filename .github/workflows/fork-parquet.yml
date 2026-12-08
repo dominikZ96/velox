@@ -18,7 +18,12 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Commit or branch to compile and test
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -36,8 +41,24 @@ jobs:
       # Official Ubuntu dependency image, pinned for repeatable validation.
       VELOX_CI_IMAGE: ghcr.io/facebookincubator/velox-dev@sha256:3a58912c27609a95fad92b2c2a901322c268d3c1e5905fe91290a16426930629
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out CI configuration
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Preserve the CI script before checking out source
+        id: ci-script
+        run: |
+          cp .github/scripts/fork-parquet-ci.sh "$RUNNER_TEMP/fork-parquet-ci.sh"
+          echo "cache-key=${{ hashFiles('.github/workflows/fork-parquet.yml', '.github/scripts/fork-parquet-ci.sh') }}" >> "$GITHUB_OUTPUT"
+          git log -1 --format='CI configuration: %H'
+          sha256sum "$RUNNER_TEMP/fork-parquet-ci.sh"
+
+      - name: Check out source to validate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_ref || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - name: Make room for the dependency image and build
@@ -49,9 +70,9 @@ jobs:
         id: cache
         with:
           path: ${{ runner.temp }}/velox-ccache
-          key: fork-in-range-${{ runner.os }}-${{ hashFiles('.github/workflows/fork-parquet.yml', '.github/scripts/fork-parquet-ci.sh', 'scripts/setup-versions.sh') }}-${{ github.sha }}
+          key: fork-in-range-${{ runner.os }}-${{ steps.ci-script.outputs.cache-key }}-${{ hashFiles('scripts/setup-versions.sh') }}-${{ github.run_id }}
           restore-keys: |
-            fork-in-range-${{ runner.os }}-${{ hashFiles('.github/workflows/fork-parquet.yml', '.github/scripts/fork-parquet-ci.sh', 'scripts/setup-versions.sh') }}-
+            fork-in-range-${{ runner.os }}-${{ steps.ci-script.outputs.cache-key }}-${{ hashFiles('scripts/setup-versions.sh') }}-
             fork-in-range-${{ runner.os }}-
 
       - name: Build and validate in the official dependency image
@@ -59,10 +80,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/velox-ccache"
           docker run --rm \
             --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume "$RUNNER_TEMP/fork-parquet-ci.sh:/ci/fork-parquet-ci.sh:ro" \
             --volume "$RUNNER_TEMP/velox-ccache:/ccache" \
             --workdir /workspace \
             --env CCACHE_DIR=/ccache \
-            "$VELOX_CI_IMAGE" bash .github/scripts/fork-parquet-ci.sh
+            "$VELOX_CI_IMAGE" bash /ci/fork-parquet-ci.sh
 
       - name: Upload test reports and build logs
         if: always()
