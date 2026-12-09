@@ -18,13 +18,11 @@
 #include <memory>
 
 #include <velox/type/Filter.h>
-#include "velox/expression/ExprToSubfieldFilter.h"
 
 #include <gtest/gtest.h>
 
 using namespace facebook::velox;
 using namespace facebook::velox::common;
-using namespace facebook::velox::exec;
 
 class FilterSerDeTest : public testing::Test {
  protected:
@@ -107,6 +105,25 @@ TEST_F(FilterSerDeTest, valuesFilters) {
       testSerde(HugeintValuesUsingHashTable(
           lowerHugeint, upperHugeint, valuesHugeint, nullAllowed));
     }
+  }
+}
+
+TEST_F(FilterSerDeTest, bytesValuesSortedRange) {
+  const std::string prefix(128, 'x');
+  for (bool nullAllowed : {false, true}) {
+    folly::dynamic serialized;
+    {
+      BytesValues original(
+          {prefix + "z", prefix + "a", prefix + "a"}, nullAllowed);
+      serialized = original.serialize();
+    }
+    auto restored = ISerializable::deserialize<Filter>(serialized);
+    EXPECT_FALSE(restored->testBytesRange(prefix + "m", prefix + "n", false));
+    EXPECT_TRUE(restored->testBytesRange(prefix + "a", prefix + "n", false));
+    EXPECT_EQ(
+        restored->testBytesRange(prefix + "m", prefix + "n", true),
+        nullAllowed);
+    EXPECT_TRUE(restored->testBytes((prefix + "z").data(), prefix.size() + 1));
   }
 }
 

@@ -725,25 +725,37 @@ DEBUG_ONLY_TEST_F(TableScanTest, timeLimitInGetOutput) {
 }
 
 TEST_F(TableScanTest, outputBatchRowsOverride) {
-  auto vectors = makeVectors(1, 500);
-  auto filePath = writeToFile(vectors);
+  const auto vectors = makeVectors(1, 500);
+  const auto filePath = writeToFile(vectors);
 
   constexpr uint32_t kBatchRowsOverride{100};
-  auto batches = AssertQueryBuilder(duckDbQueryRunner_)
-                     .plan(tableScanNode())
-                     .splits(makeHiveConnectorSplits({filePath}))
-                     .config(
-                         QueryConfig::kTableScanOutputBatchRowsOverride,
-                         kBatchRowsOverride)
-                     .copyResultBatches(pool());
+  std::atomic_uint64_t estimateCalls{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::connector::FileDataSource::estimatedRowSize",
+      std::function<void(int64_t*)>([&](int64_t*) { ++estimateCalls; }));
 
-  ASSERT_FALSE(batches.empty());
-  for (auto i = 0; i + 1 < batches.size(); ++i) {
-    EXPECT_EQ(batches[i]->size(), kBatchRowsOverride);
+  for (const bool useSplitHint : {false, true}) {
+    SCOPED_TRACE(useSplitHint ? "split hint" : "query override");
+    auto split = makeHiveConnectorSplit(filePath);
+    if (useSplitHint) {
+      split->batchSizeHint = kBatchRowsOverride;
+    }
+    auto query = AssertQueryBuilder(duckDbQueryRunner_);
+    query.plan(tableScanNode()).split(split);
+    if (!useSplitHint) {
+      query.config(
+          QueryConfig::kTableScanOutputBatchRowsOverride, kBatchRowsOverride);
+    }
+    const auto batches = query.copyResultBatches(pool());
+
+    ASSERT_FALSE(batches.empty());
+    for (auto i = 0; i + 1 < batches.size(); ++i) {
+      EXPECT_EQ(batches[i]->size(), kBatchRowsOverride);
+    }
+    EXPECT_LE(batches.back()->size(), kBatchRowsOverride);
+    EXPECT_EQ(estimateCalls.load(), 0);
+    assertEqualResults(vectors, batches);
   }
-  EXPECT_LE(batches.back()->size(), kBatchRowsOverride);
-
-  assertEqualResults(vectors, batches);
 }
 
 TEST_F(TableScanTest, subfieldPruningRowType) {
@@ -1341,7 +1353,8 @@ TEST_F(TableScanTest, missingColumns) {
 
   // Use missing column 'c1' in 'is null' filter, while not selecting 'c1'.
   common::SubfieldFilters filters;
-  filters[common::Subfield("c1")] = lessThanOrEqualDouble(1050.0, true);
+  filters[common::Subfield("c1")] =
+      common::Filter::lessThanOrEqualDouble(1050.0, true);
   auto tableHandle = std::make_shared<HiveTableHandle>(
       kHiveConnectorId, "tmp", std::move(filters), nullptr, dataColumns);
   connector::ColumnHandleMap assignments;
@@ -2616,7 +2629,8 @@ TEST_F(TableScanTest, statsBasedSkipping) {
   createDuckDbTable({rowVector});
 
   // c0 <= -1 -> whole file should be skipped based on stats
-  auto subfieldFilters = singleSubfieldFilter("c0", lessThanOrEqual(-1));
+  auto subfieldFilters =
+      singleSubfieldFilter("c0", common::Filter::lessThanOrEqual(-1));
 
   connector::ColumnHandleMap assignments = {
       {"c1", regularColumn("c1", INTEGER())}};
@@ -2644,74 +2658,86 @@ TEST_F(TableScanTest, statsBasedSkipping) {
   EXPECT_EQ(0, stats.outputRows);
 
   // c2 = "tomato" -> whole file should be skipped based on stats
-  subfieldFilters = singleSubfieldFilter("c2", equal("tomato"));
+  subfieldFilters = singleSubfieldFilter("c2", common::Filter::equal("tomato"));
   stats = runScan("SELECT c1 FROM tmp WHERE c2 = 'tomato'");
   EXPECT_EQ(0, stats.rawInputRows);
   EXPECT_EQ(1, stats.customSum(dwio::common::kSkippedSplits));
 
   // c2 in ("x", "y") -> whole file should be skipped based on stats
-  subfieldFilters =
-      singleSubfieldFilter("c2", orFilter(equal("x"), equal("y")));
+  subfieldFilters = singleSubfieldFilter(
+      "c2",
+      common::Filter::orFilter(
+          common::Filter::equal("x"), common::Filter::equal("y")));
   stats = runScan("SELECT c1 FROM tmp WHERE c2 IN ('x', 'y')");
   EXPECT_EQ(0, stats.rawInputRows);
   EXPECT_EQ(1, stats.customSum(dwio::common::kSkippedSplits));
 
   // c0 >= 11,111 - first stride should be skipped based on stats
-  subfieldFilters = singleSubfieldFilter("c0", greaterThanOrEqual(11'111));
+  subfieldFilters =
+      singleSubfieldFilter("c0", common::Filter::greaterThanOrEqual(11'111));
   stats = runScan("SELECT c1 FROM tmp WHERE c0 >= 11111");
   EXPECT_EQ(size - 10'000, stats.rawInputRows);
   EXPECT_EQ(1, stats.customSum(dwio::common::kSkippedStrides));
 
   // c2 = "banana" - odd stripes should be skipped based on stats
-  subfieldFilters = singleSubfieldFilter("c2", equal("banana"));
+  subfieldFilters = singleSubfieldFilter("c2", common::Filter::equal("banana"));
   stats = runScan("SELECT c1 FROM tmp WHERE c2 = 'banana'");
   EXPECT_EQ(20'000, stats.rawInputRows);
   EXPECT_EQ(2, stats.customSum(dwio::common::kSkippedStrides));
 
   // c2 in ("banana", "y") -> same as previous
-  subfieldFilters =
-      singleSubfieldFilter("c2", orFilter(equal("banana"), equal("y")));
+  subfieldFilters = singleSubfieldFilter(
+      "c2",
+      common::Filter::orFilter(
+          common::Filter::equal("banana"), common::Filter::equal("y")));
   stats = runScan("SELECT c1 FROM tmp WHERE c2 IN ('banana', 'y')");
   EXPECT_EQ(20'000, stats.rawInputRows);
   EXPECT_EQ(2, stats.customSum(dwio::common::kSkippedStrides));
 
   // c2 = "squash" - even stripes should be skipped based on stats
-  subfieldFilters = singleSubfieldFilter("c2", equal("squash"));
+  subfieldFilters = singleSubfieldFilter("c2", common::Filter::equal("squash"));
   stats = runScan("SELECT c1 FROM tmp WHERE c2 = 'squash'");
   EXPECT_EQ(size - 20'000, stats.rawInputRows);
   EXPECT_EQ(2, stats.customSum(dwio::common::kSkippedStrides));
 
   // c2 in ("banana", "squash") -> no skipping
-  subfieldFilters =
-      singleSubfieldFilter("c2", orFilter(equal("banana"), equal("squash")));
+  subfieldFilters = singleSubfieldFilter(
+      "c2",
+      common::Filter::orFilter(
+          common::Filter::equal("banana"), common::Filter::equal("squash")));
   stats = runScan("SELECT c1 FROM tmp WHERE c2 IN ('banana', 'squash')");
   EXPECT_EQ(31'234, stats.rawInputRows);
   EXPECT_FALSE(stats.hasCustomStat(dwio::common::kSkippedStrides));
 
   // c0 <= 100 AND c0 >= 20'100 - skip second stride
   subfieldFilters = singleSubfieldFilter(
-      "c0", bigintOr(lessThanOrEqual(100), greaterThanOrEqual(20'100)));
+      "c0",
+      common::Filter::bigintOr(
+          common::Filter::lessThanOrEqual(100),
+          common::Filter::greaterThanOrEqual(20'100)));
   stats = runScan("SELECT c1 FROM tmp WHERE c0 <= 100 OR c0 >= 20100");
   EXPECT_EQ(size - 10'000, stats.rawInputRows);
   EXPECT_EQ(1, stats.customSum(dwio::common::kSkippedStrides));
 
   // c0 between 10'100 and 10'500 - all strides but second should be skipped
   // based on stats
-  subfieldFilters = singleSubfieldFilter("c0", between(10'100, 10'500));
+  subfieldFilters =
+      singleSubfieldFilter("c0", common::Filter::between(10'100, 10'500));
   stats = runScan("SELECT c1 FROM tmp WHERE c0 between 10100 AND 10500");
   EXPECT_EQ(10'000, stats.rawInputRows);
   EXPECT_EQ(3, stats.customSum(dwio::common::kSkippedStrides));
 
   // c0 <= 1,234 - all strides but first should be skipped
-  subfieldFilters = singleSubfieldFilter("c0", lessThanOrEqual(1'234));
+  subfieldFilters =
+      singleSubfieldFilter("c0", common::Filter::lessThanOrEqual(1'234));
   stats = runScan("SELECT c1 FROM tmp WHERE c0 <= 1234");
   EXPECT_EQ(10'000, stats.rawInputRows);
   EXPECT_EQ(3, stats.customSum(dwio::common::kSkippedStrides));
 
   // c0 >= 10234 AND c1 <= 20345 - first and last strides should be skipped
   subfieldFilters = SubfieldFiltersBuilder()
-                        .add("c0", greaterThanOrEqual(10234))
-                        .add("c1", lessThanOrEqual(20345))
+                        .add("c0", common::Filter::greaterThanOrEqual(10234))
+                        .add("c1", common::Filter::lessThanOrEqual(20345))
                         .build();
   stats = runScan("SELECT c1 FROM tmp WHERE c0 >= 10234 AND c1 <= 20345");
   EXPECT_EQ(20'000, stats.rawInputRows);
@@ -3095,10 +3121,13 @@ TEST_F(TableScanTest, statsBasedAndRegularSkippingComplexTypes) {
           size, [](auto row) { return row * 3 + 0.1; }, isNullAt),
   })});
 
-  auto filters = singleSubfieldFilter(
-      "c0",
-      bigintOr(
-          lessThanOrEqual(10), between(600, 650), greaterThanOrEqual(21'234)));
+  auto filters = singleSubfieldFilter("c0", [] {
+    std::vector<std::unique_ptr<common::Filter>> disjuncts;
+    disjuncts.emplace_back(common::Filter::lessThanOrEqual(10));
+    disjuncts.emplace_back(common::Filter::between(600, 650));
+    disjuncts.emplace_back(common::Filter::greaterThanOrEqual(21'234));
+    return common::Filter::makeOr(std::move(disjuncts));
+  }());
 
   auto rowType = rowVector->rowType();
 
@@ -3128,7 +3157,7 @@ TEST_F(TableScanTest, filterPushdown) {
   // c1 >= 0 or null and c3 is true
   common::SubfieldFilters subfieldFilters =
       SubfieldFiltersBuilder()
-          .add("c1", greaterThanOrEqual(0, true))
+          .add("c1", common::Filter::greaterThanOrEqual(0, true))
           .add("c3", std::make_unique<common::BoolValue>(true, false))
           .build();
   auto tableHandle = makeTableHandle(
@@ -3544,7 +3573,8 @@ TEST_F(TableScanTest, bucketPruning) {
     PlanBuilder builder;
     auto plan = makeScan(
                     builder,
-                    common::test::singleSubfieldFilter("c0", exec::in({1, 5})),
+                    common::test::singleSubfieldFilter(
+                        "c0", common::Filter::in({1, 5})),
                     HiveBucketProperty::Kind::kHiveCompatible)
                     .planNode();
     auto task =
@@ -3566,7 +3596,8 @@ TEST_F(TableScanTest, bucketPruning) {
     PlanBuilder builder;
     auto plan = makeScan(
                     builder,
-                    common::test::singleSubfieldFilter("c0", exec::in({1, 5})),
+                    common::test::singleSubfieldFilter(
+                        "c0", common::Filter::in({1, 5})),
                     HiveBucketProperty::Kind::kHiveCompatible)
                     .planNode();
     auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
@@ -3581,7 +3612,8 @@ TEST_F(TableScanTest, bucketPruning) {
     PlanBuilder builder;
     auto plan = makeScan(
                     builder,
-                    common::test::singleSubfieldFilter("c0", exec::in({1, 5})),
+                    common::test::singleSubfieldFilter(
+                        "c0", common::Filter::in({1, 5})),
                     HiveBucketProperty::Kind::kPrestoNative)
                     .planNode();
     auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
@@ -4857,8 +4889,8 @@ TEST_F(TableScanTest, parallelPrepareWithSubfieldFilters) {
   auto filePath = writeToFile(data);
 
   auto subfieldFilters = SubfieldFiltersBuilder()
-                             .add("c0", greaterThanOrEqual(10))
-                             .add("c1", lessThan(150))
+                             .add("c0", common::Filter::greaterThanOrEqual(10))
+                             .add("c1", common::Filter::lessThan(150))
                              .build();
 
   auto outputType = ROW({{"c0", INTEGER()}, {"c1", BIGINT()}});
@@ -6644,8 +6676,8 @@ TEST_F(TableScanTest, statsBasedFilterReorderBothEnabledAndDisabled) {
     auto tableHandle = makeTableHandle(
         // Set the filter conditions can't leverage the column stats.
         SubfieldFiltersBuilder()
-            .add("c1", in({1, 7, 11}, true))
-            .add("c3", in({1, 7, 11}, true))
+            .add("c1", common::Filter::in({1, 7, 11}, true))
+            .add("c3", common::Filter::in({1, 7, 11}, true))
             .build(),
         nullptr,
         "hive_table",

@@ -2565,6 +2565,91 @@ TEST_F(TestReader, alwaysTrueFilterKeepsNulls) {
   }
 }
 
+TEST_F(TestReader, varcharInRowGroupPruning) {
+  constexpr vector_size_t kStride = 1'000;
+  const std::vector<std::string> values{
+      "ant", "bee", "maple", "oak", "yak", "zebra"};
+  auto strings = makeFlatVector<std::string>(
+      3 * kStride,
+      [&](auto row) { return values[2 * (row / kStride) + row % 2]; },
+      [&](auto row) {
+        return row >= kStride && row < 2 * kStride && row % 10 == 0;
+      });
+  auto input = makeRowVector(
+      {makeFlatVector<int64_t>(3 * kStride, std::identity{}), strings});
+  auto schema = asRowType(input->type());
+
+  for (bool dictionary : {false, true}) {
+    SCOPED_TRACE(dictionary);
+    auto config = std::make_shared<dwrf::Config>();
+    config->set(dwrf::Config::ROW_INDEX_STRIDE, uint32_t{kStride});
+    config->set(dwrf::Config::STRING_DICTIONARY_ENCODING_ENABLED, dictionary);
+    auto [writer, reader] = createWriterReader(
+        {input},
+        pool(),
+        dataIoStats_,
+        metadataIoStats_,
+        config,
+        E2EWriterTestUtil::simpleFlushPolicyFactory(false));
+    ASSERT_EQ(reader->getNumberOfStripes(), 1);
+
+    for (bool nullAllowed : {false, true}) {
+      SCOPED_TRACE(nullAllowed);
+      for (bool multiRange : {false, true}) {
+        SCOPED_TRACE(multiRange);
+        std::unique_ptr<common::Filter> filter =
+            std::make_unique<common::BytesValues>(
+                std::vector<std::string>{"bee", "yak"},
+                multiRange || nullAllowed);
+        if (multiRange) {
+          // Only the outer filter's null flag controls an OR's null handling.
+          std::vector<std::unique_ptr<common::Filter>> filters;
+          filters.push_back(std::move(filter));
+          filters.push_back(
+              std::make_unique<common::BytesRange>(
+                  "walnut", false, false, "walnut", false, false, false));
+          filter = std::make_unique<common::MultiRange>(
+              std::move(filters), nullAllowed);
+        }
+        auto spec = std::make_shared<common::ScanSpec>("<root>");
+        spec->addAllChildFields(*schema);
+        spec->childByName("c1")->setFilter(std::move(filter));
+        RowReaderOptions options;
+        options.setScanSpec(spec);
+        auto rowReader = reader->createRowReader(options);
+        auto output = BaseVector::create(schema, 0, pool());
+        std::vector<int64_t> actual;
+        while (rowReader->next(256, output)) {
+          auto* rows = output->as<RowVector>();
+          DecodedVector ids(*rows->childAt(0));
+          DecodedVector names(*rows->childAt(1));
+          for (vector_size_t i = 0; i < rows->size(); ++i) {
+            const auto id = ids.valueAt<int64_t>(i);
+            actual.push_back(id);
+            ASSERT_EQ(names.isNullAt(i), strings->isNullAt(id));
+            if (!names.isNullAt(i)) {
+              EXPECT_EQ(names.valueAt<StringView>(i), strings->valueAt(id));
+            }
+          }
+        }
+        std::vector<int64_t> expected;
+        for (vector_size_t i = 0; i < input->size(); ++i) {
+          if (strings->isNullAt(i) ? nullAllowed
+                                   : (strings->valueAt(i) == "bee" ||
+                                      strings->valueAt(i) == "yak")) {
+            expected.push_back(i);
+          }
+        }
+        EXPECT_EQ(actual, expected);
+        RuntimeStats stats;
+        rowReader->updateRuntimeStats(stats);
+        // The middle stride overlaps [bee, yak], but has no IN candidates.
+        EXPECT_EQ(stats.skippedStrides, nullAllowed ? 0 : 1);
+      }
+    }
+  }
+}
+
 TEST_F(TestReader, alwaysTrueFilterWithRangeFilter) {
   constexpr vector_size_t kSize{1'000};
   auto input = makeRowVector({
@@ -4368,7 +4453,7 @@ TEST_F(TestReader, boundedPrefetchReadsAfterRejectedEstimation) {
   }
 }
 
-DEBUG_ONLY_TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
+TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
   const int kNumStripes = 2;
   const int kRowsPerStripe = 100;
   std::vector<VectorPtr> batches;
@@ -4400,21 +4485,10 @@ DEBUG_ONLY_TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
       std::make_shared<InMemoryReadFile>(std::move(data)),
       FileIoContext{.pool = pool()});
 
-  std::atomic<int> asyncLoadsStarted{0};
-  std::atomic<int> loadsCompleted{0};
-  folly::Baton<> queuedLoad;
-  folly::Baton<> release;
-
-  SCOPED_TESTVALUE_SET(
-      "facebook::velox::dwio::common::ParallelUnitLoader::load",
-      std::function<void(void*)>([&](void*) {
-        if (asyncLoadsStarted.fetch_add(1) == 1) {
-          queuedLoad.post();
-          release.wait();
-        }
-      }));
-
-  auto ioExecutor = std::make_shared<folly::IOThreadPoolExecutor>(2);
+  size_t numCompletedLoads{0};
+  size_t numScheduledPrefetches{0};
+  // Keep speculative loads queued until reader-owned dependencies are freed.
+  folly::ManualExecutor executor;
 
   // Make sure ReaderOptions and DwrfRowReader are freed after {} scope
   {
@@ -4427,25 +4501,27 @@ DEBUG_ONLY_TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
     RowReaderOptions rowReaderOpts;
     rowReaderOpts.setUnitLoaderFactory(
         std::make_shared<ParallelUnitLoaderFactory>(
-            ioExecutor.get(),
+            &executor,
             2,
             ParallelUnitLoaderOptions{.metricCallback = [&](auto event, auto) {
               if (event == UnitLoader::Event::kLoadFinished) {
-                ++loadsCompleted;
+                ++numCompletedLoads;
+              } else if (event == UnitLoader::Event::kPrefetchScheduled) {
+                ++numScheduledPrefetches;
               }
             }}));
     auto rowReader = reader->createRowReader(rowReaderOpts);
 
     VectorPtr batch;
-    rowReader->next(50, batch);
-    queuedLoad.wait();
+    ASSERT_EQ(rowReader->next(50, batch), 50);
+    EXPECT_EQ(numCompletedLoads, 1);
+    EXPECT_EQ(numScheduledPrefetches, 1);
     rowReader.reset();
-    EXPECT_EQ(loadsCompleted.load(), 1);
+    EXPECT_EQ(numCompletedLoads, 1);
   }
 
-  release.post();
-  ioExecutor->join();
-  EXPECT_EQ(loadsCompleted.load(), 1);
+  executor.drain();
+  EXPECT_EQ(numCompletedLoads, 1);
 }
 
 TEST_F(TestReader, extractionTransformMapKeys) {
